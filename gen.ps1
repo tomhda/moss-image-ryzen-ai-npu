@@ -9,7 +9,8 @@ param(
     [int]$Width,
     [int]$Height,
     [string]$InitImage = '',
-    [double]$Strength = 0.90
+    [double]$Strength = 0.90,
+    [switch]$Fast
 )
 # 入口: 入力画像の符号化 (任意) -> 文字 -> DiT -> VAE を別プロセスで順に回す (PowerShell 7)。
 # 終了コード: 0 = 全部できた, 3 = SKIP があった (ほかはできた), それ以外 = 失敗。
@@ -28,6 +29,10 @@ if ($PSBoundParameters.ContainsKey('Width') -or $PSBoundParameters.ContainsKey('
     }
 } else {
     $Width = $Height = $Size
+}
+$decodeThreads = $VaeThreads
+if ($Fast -and -not $PSBoundParameters.ContainsKey('VaeThreads')) {
+    $decodeThreads = [Math]::Min([Environment]::ProcessorCount, 4)
 }
 $gridArgs = @('--width', "$Width", '--height', "$Height")
 $canDecodeNpu = $Width -eq 1024 -and $Height -eq 1024
@@ -164,6 +169,7 @@ try {
     if ($s.exit_code -ne 0) { $finalCode = $s.exit_code } else {
         $ditArgs = @('--items', $Items, '--out', $Out, '--size', "$Size", '--run-id', $runId)
         $ditArgs += $gridArgs
+        if ($Fast) { $ditArgs += @('--reuse-ffn', '--load-threads', '4') }
         if ($hasImage) { $ditArgs += @('--strength', $Strength.ToString('R', [Globalization.CultureInfo]::InvariantCulture)) }
         if ($DitExtra -ne '') { $ditArgs += ($DitExtra -split '\s+' | Where-Object { $_ -ne '' }) }
         $s = RunStage 'dit' $npuPy 'stage_dit.py' $ditArgs $true
@@ -172,7 +178,7 @@ try {
             if ($Vae -eq 'npu') {
                 $s = RunStage 'vae' $npuPy 'stage_vae_npu.py' @('--out', $Out, '--intra', "$VaeThreads", '--size', "$Size", '--run-id', $runId) $true
             } else {
-                $vaeArgs = @('--out', $Out, '--threads', "$VaeThreads", '--size', "$Size", '--run-id', $runId) + $gridArgs
+                $vaeArgs = @('--out', $Out, '--threads', "$decodeThreads", '--size', "$Size", '--run-id', $runId) + $gridArgs
                 $s = RunStage 'vae' $textPy 'stage_vae.py' $vaeArgs $false
             }
             $stages += $s

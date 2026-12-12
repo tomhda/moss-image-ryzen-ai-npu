@@ -71,11 +71,41 @@ Chained through 42 blocks, these differences grow. The transformer's output at e
 
 `gen.ps1` runs text encoding, the transformer and decoding in separate processes. Image-to-image runs a VAE encoder first. The text encoder and CPU VAE use the text environment. The transformer and NPU decoder use the Ryzen AI environment.
 
-Freeing DD sessions and creating them again in the same process crashed with an access violation, so when the blocks do not fit in one process, each step and each group of blocks runs in its own child process that creates its sessions once. The 512 frame uses one process for all 84 sessions when at least 15,724 MiB is free. This estimate includes 350 MiB for each of the 42 pairs plus a 1,024 MiB reserve. Below that threshold the default is two groups of 21 blocks. The 1024 frame uses three groups of 14 blocks and budgets 750 MiB per pair, counting the first run. Each configuration checks the memory estimate for its largest group before loading.
+Recreating DD sessions after releasing the last one in a process caused an access violation. The default path isolates each group and step in a child process when all sessions do not fit together. The default 512 path uses one process for all 84 sessions when at least 15,724 MiB is free. This estimate includes 350 MiB for each of the 42 pairs plus a 1,024 MiB reserve. Below that threshold the default is two groups of 21 blocks. The default 1024 path uses three groups of 14 blocks and budgets 750 MiB per pair, counting the first run. Each configuration checks the memory estimate for its largest group before loading.
 
 PyTorch, the text encoder and the CPU decoder default to one thread each. Parallel session loading can use several cores at once.
 
 Windows takes a kernel live dump when a single NPU call runs longer than about 3 seconds. Each DD call here is much shorter, and no live dumps were recorded in the test runs.
+
+## Reusing FFN sessions
+
+`-Fast` selects `--reuse-ffn --load-threads 4` for the transformer. [The session manager](../src/dit_reuse.py) keeps every feed-forward session across all steps in one DiT process. It constructs the first attention and FFN pair serially, then the other 41 FFNs. At 1024 it loads at most four attention layers at once. At 512 the limit is seven. The final group can be smaller. All loads finish before the first inference in a group. The process handles every prompt in that group before releasing its attention sessions. The 42 FFNs stay alive throughout, so the session count never drops to zero between groups.
+
+A four-step run creates 42 FFN and 168 attention sessions, compared with 168 of each in the grouped path. It also avoids transferring hidden states through temporary files between workers. The four-step Euler update uses the fp32 training grid of the pinned MOSS scheduler. Rebuilding that grid in PyTorch preserves its rounding, including the timesteps near 910 and 24, and avoids loading the full diffusion pipeline in the DiT process. Image-to-image uses the same partial first step as the regular scheduler.
+
+### Measuring NPU activity
+
+The [figure](../README.md#npu-activity) uses two [traces](measurements/ffn-reuse.csv) of `examples/cafe.json`, seed 1234. These are separate from the paired end-to-end timings. The default trace used a cached text embedding. The `-Fast` trace generated an identical embedding from scratch. Text processing ends before the recorded interval. The final latents and PNG files were byte-identical.
+
+For each DiT process, sample the NPU adapter's `GPU Engine` Compute running time and `GPU Process Memory` shared usage. The CSV uses a separate time origin for each mode. `elapsed_s` counts seconds from the first valid sample, `process_index` identifies successive workers within that mode, `process_compute_s` is cumulative running time for that process in seconds and `shared_bytes` is the sampled allocation in bytes.
+
+Within each process, divide consecutive differences in running time by the corresponding differences in elapsed time. Take the start of the first interval above 5% and the end of the last interval above 5% across the trace. The span includes gaps between bursts. The plotted Compute curve uses a four-interval window for readability. The peak is the maximum sampled allocation for a single DiT process, in GiB.
+
+For this pair of runs, peak NPU shared memory attributed to the active DiT process was 5.66 GiB in the grouped path and 7.07 GiB with FFN reuse. The time from the first through the last interval above 5% Compute utilization fell from 123.59 to 78.06 s. These spans exclude initial loading, text encoding and image decoding.
+
+### Memory and decoding
+
+The memory check uses available physical RAM after loading the pre- and post-processing weights. The reuse path budgets 11,000 MiB at 1024 and 10,600 MiB at 512. Below the 512 threshold it switches to the ordinary grouped memory check. The reuse path checks free memory after each wave of session creation and each layer, and stops below 2.5 GiB. The estimates are specific to the tested machine. To force a group layout, omit `-Fast`.
+
+Check `config.reuse_ffn` in `dit_log.json`. When enabled, `reuse` records the number of each kind of session, loading and attention release times and the minimum sampled free memory. `session_s` includes all the session loads, and `worker_runs` is empty. [Paired measurements](../README.md#fast-mode) include startup and shutdown.
+
+At 1024×1024 the decoder opens the same DD bundle through [the shared session loader](../src/dit_runtime.py). It registers CPU fallback and keeps runtime compilation disabled. It skips importing PyTorch, pandas and the diffusion pipeline in that process. With identical saved latents, decoder stage time including process startup fell from 10.64 to 2.21 s for `short-mug` and from 10.84 to 2.26 s for `cafe-board`. Both PNG files matched. At other dimensions the CPU decoder can use more threads without changing the initial latent of an image-to-image run. Changing the encoder thread count also changes the initial latent, so `-Fast` leaves it alone.
+
+### Output checks
+
+A single batch of `short-mug` and `cafe-board` at 512×512 with `-Fast -VaeThreads 1 -DitExtra '--verify-attention'` took 109.92 s with cached text. Both prompts shared the same 42 FFN and 168 attention sessions across four steps. The two latent files and PNGs matched their individual reference runs byte for byte.
+
+The 640×384 [image-to-image example](../README.md#image-to-image) at strength 0.90 took 74.01 s with `-Fast -VaeThreads 3 -DitExtra '--verify-attention'`. The 768×1280 portrait took 150.86 s with `-Fast`. Both used cached text, and both latent files and PNGs matched the corresponding grouped runs. These are single validation runs. See the [CPU decoder measurements](../README.md#cpu-decoding) for differences at other thread counts.
 
 ## Reducing worker overhead
 
@@ -101,9 +131,11 @@ In the repeat of `cafe-board` with the parallel loader first, both traces covere
 
 ### Checking the results
 
-Run `python validation/test_dit_worker.py` and `python validation/test_image_inputs.py` in the NPU environment for CPU-only tests. They cover every supported text length at both sizes, compare each FFN input with a whole-frame gather at representative lengths, and check worker imports, parallel loading, the low-memory stop, the optional attention check, rectangular masks, VAE layout and the noise schedule.
+Run `python validation/test_dit_worker.py` and `python validation/test_image_inputs.py` in the NPU environment for CPU-only tests. They cover every supported text length at both sizes, compare each FFN input with a whole-frame gather at representative lengths, and check worker imports, parallel loading, the low-memory stop, the optional attention check, FFN lifetimes, rectangular masks, VAE layout and the noise schedule.
 
-For a hardware comparison, use the same NPU parts and input JSON in both checkouts. Copy the same populated `cache/` into two new output folders, one per version. Use `-DitExtra '--group g2'` at 512×512 to hold the group size constant. Time the complete `gen.ps1` invocation. The stage totals in `gen_summary.json` exclude time spent in the launcher. Check that `text_manifest.json` reports a cache hit, then run `python validation/compare_outputs.py <old-output> <new-output>` to compare the final latents and pixels.
+For a hardware comparison, use the same NPU parts and input JSON in both checkouts. Copy the same populated `cache/` into two new output folders, one per version. When comparing two grouped runs at 512×512, use `-DitExtra '--group g2'` to hold the group size constant. With `-Fast`, leave `--group` at its default (`auto`). Time the complete `gen.ps1` invocation. The stage totals in `gen_summary.json` exclude time spent in the launcher. Check that `text_manifest.json` reports a cache hit, then run `python validation/compare_outputs.py <old-output> <new-output>` to compare the final latents and pixels.
+
+A separate test on the grouped path used four loader threads and timed inference on layers 0–13 after loading. Four runs kept the worker on the fast CPU cores and four restored the original affinity before inference. Mean layer times were 5.597 and 5.606 s respectively. All eight hashes matched. The grouped path retains its previous affinity setting. The reuse path inherits the CPU set of the parent.
 
 ### Attention repeatability
 
@@ -113,7 +145,13 @@ Use `-DitExtra '--verify-attention'` to run each attention call twice and compar
 
 In two 16-item runs of that group with the check enabled, 7 of 672 attention calls needed a third pass. All 32 group outputs matched the reference. This is a group-level stress test.
 
-In one complete 512×512 run of `short-mug` with the check enabled, layer 40 needed a third call in step 3 of 4. The eight worker output hashes, final latents and PNG matched the baseline. The checked run took 141.82 s. The updated runtime took 112.49 s in a separate run with the check off. These individual runs also reflect variations in system load. At 1024×1024 the optional check was tested on block 0 only. The timings in the README use the default single call.
+In one complete 512×512 run of `short-mug` with the check enabled, layer 40 needed a third call in step 3 of 4. The eight worker output hashes, final latents and PNG matched the baseline. The checked run took 141.82 s. The updated runtime took 112.49 s in a separate run with the check off. These individual runs also reflect variations in system load.
+
+In a later 512×512 run of `short-mug` with `--group g2` and the check off, the first difference appeared at the output of layers 21–41 in the second step. The input file for that group was byte-identical to the reference. The final image differed in 192,503 pixels by up to 65 levels per channel. The particular operation responsible for this difference was not recorded.
+
+A separate run with the check enabled needed a third call at layer 34 in the first step and layer 13 in the last step. All eight group outputs, the final latent and the PNG matched the reference. This test used the regular grouped path. The 1024×1024 [timing pairs](../README.md#fast-mode) and NPU traces used a single attention call per layer.
+
+At 1024×1024 a separate run of `cafe-board` with cached text and `-Fast -DitExtra '--verify-attention'` took 136.52 s. All 168 pairs of attention outputs matched on the first two calls. The final latent and PNG matched the single-call run byte for byte. One run does not establish repeatability across machines or driver versions.
 
 ## Image-to-image
 

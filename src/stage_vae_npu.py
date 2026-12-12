@@ -31,19 +31,12 @@ def to_uint8(image):
     return (np.clip(image[0].transpose(1, 2, 0) / 2 + 0.5, 0, 1) * 255).round().astype(np.uint8)
 
 def make_session(intra):
-    import onnxruntime
+    # Use the same DD settings without importing the diffusion pipeline.
+    from dit_runtime import dd_session_dir
     genai = cfg.genai_sd()
-    sys.path.insert(0, str(genai))
-    from src.utils import common
     os.environ.setdefault('DD_ROOT', str(genai / 'lib'))
     os.environ.setdefault('DD_PLUGINS_ROOT', str(genai / 'lib' / 'transaction' / 'stx'))
-    klein = cfg.klein_vae_dd()
-    custom_op = cfg.ryzen_dll()
-    so = common.config_session_options(str(custom_op), klein, False, -1.0, [common.EP_NAME, 'CPUExecutionProvider'])
-    if intra:
-        so.intra_op_num_threads = intra
-        so.inter_op_num_threads = 1
-    return onnxruntime.InferenceSession(str(klein / 'replaced.onnx'), sess_options=so)
+    return dd_session_dir(cfg.klein_vae_dd(), 'replaced.onnx', intra, cpu_fallback=True)
 
 def main():
     ap = argparse.ArgumentParser()

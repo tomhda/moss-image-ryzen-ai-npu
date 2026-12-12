@@ -3,6 +3,8 @@ parts/
 models/
 outputs/
 *.png
+!/docs/images/ffn-reuse.png
+!/docs/images/ffn-reuse-ja.png
 __pycache__/
 .run/
 .gen.lock

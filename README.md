@@ -1,6 +1,6 @@
 # MOSS-Image-SFT 4-step on the AMD Ryzen AI NPU
 
-AMD Ryzen AI NPU (XDNA 2) port of the [MOSS-Image-SFT](https://huggingface.co/OpenMOSS-Team/MOSS-Image-SFT) 4-step text-to-image model ([akhaliq/MOSS-Image-SFT-4-steps](https://huggingface.co/akhaliq/MOSS-Image-SFT-4-steps) LoRA merged). Generate square or rectangular images with up to 1,048,576 pixels. [Image-to-image](#image-to-image) is experimental. Unofficial; see [NOTICE.md](NOTICE.md).
+AMD Ryzen AI NPU (XDNA 2) port of the [MOSS-Image-SFT](https://huggingface.co/OpenMOSS-Team/MOSS-Image-SFT) 4-step text-to-image model ([akhaliq/MOSS-Image-SFT-4-steps](https://huggingface.co/akhaliq/MOSS-Image-SFT-4-steps) LoRA merged). Generate square or rectangular images with up to 1,048,576 pixels. [Image-to-image](#image-to-image) is experimental. See [Fast mode](#fast-mode) for timings and NPU activity graphs. This is an unofficial port. See [NOTICE.md](NOTICE.md).
 
 This repository holds the setup, generation and conversion scripts. The NPU model files are on Hugging Face ([Tomoali/MOSS-Image-SFT-4-steps-ryzen-ai-npu](https://huggingface.co/Tomoali/MOSS-Image-SFT-4-steps-ryzen-ai-npu)) and are downloaded by `setup.ps1`.
 
@@ -17,7 +17,7 @@ This repository holds the setup, generation and conversion scripts. The NPU mode
 | VAE encoder for image-to-image and decoder for sizes other than 1024×1024 | CPU, 1 thread by default | MOSS-Image-SFT, fp32 |
 | VAE decoder at 1024² | NPU | AMD's compiled FLUX.2 decoder from [amd/FLUX.2-klein-4B-amdnpu](https://huggingface.co/amd/FLUX.2-klein-4B-amdnpu). `-Vae cpu` uses the MOSS decoder instead |
 
-Each stage runs in its own process. The transformer blocks were converted with the DynamicDispatch tools of Ryzen AI Software 1.8.0, the same tools AMD uses for its FLUX.2-klein and SD 3.5 NPU releases. How the model was fitted to them is in [docs/how-it-works.md](docs/how-it-works.md).
+The text encoder, transformer and VAE run in separate processes. The transformer blocks were converted with the DynamicDispatch tools of Ryzen AI Software 1.8.0, the same tools AMD uses for its FLUX.2-klein and SD 3.5 NPU releases. How the model was fitted to them is in [docs/how-it-works.md](docs/how-it-works.md).
 
 ## Verified configuration
 
@@ -78,14 +78,15 @@ The image is written to `<Out>\<id>_s<seed>.png`. The same folder gets the final
 | `-Size` | `512` (default) or `1024` for a square. With explicit dimensions it selects the attention frame |
 | `-Width`, `-Height` | Supply both in pixels. Each must be a positive multiple of 16. See [rectangular images](#rectangular-images) |
 | `-InitImage`, `-Strength` | Initial image shared by all prompts, and its starting noise level, `0 < strength ≤ 1` (default 0.90) |
+| `-Fast` | [Reuse FFN sessions](#fast-mode) with Ryzen AI 1.8.0 and the bundled 64-bit ORT 1.27.0. Keep `--group auto`. Off by default |
 | `-DitExtra '--load-threads 4'` | Load sessions in parallel in grouped workers. Default 1. See [measurements](#parallel-session-loading) |
 | `-Vae` | `cpu` or `npu`. The NPU decoder is the default at 1024×1024 and only works at that size. Other sizes use the CPU |
-| `-TextThreads`, `-VaeThreads` | CPU threads for the text encoder and the CPU VAE. Default 1 |
+| `-TextThreads`, `-VaeThreads` | CPU threads for the text encoder and the CPU VAE. Default 1, except for CPU decoding with `-Fast` |
 | `-DitExtra '--verify-attention'` | Optional [attention repeatability check](docs/how-it-works.md#attention-repeatability). Adds extra NPU calls. Off by default |
 
 Exit codes: `0` all images done, `3` some prompts were longer than the limit and skipped (`SKIP id=... tokens=...`; the others are done), `2` bad input or the output folder is in use by another run, anything else a failure. A run never reuses images from an earlier run in the same folder.
 
-Putting several prompts in one items file shares the cost of loading the text encoder and creating NPU sessions. When repeatedly running a 512×512 group on driver 32.0.20102.4480, the same input sometimes produced different attention outputs. Use `-DitExtra '--verify-attention'` to check each attention call if repeatability matters.
+Putting several prompts in one items file shares the cost of loading the text encoder and creating NPU sessions. When repeatedly running a 512×512 group on driver 32.0.20102.4480, the same input sometimes produced different attention outputs. If repeatability matters at 512×512, use `-DitExtra '--verify-attention'` to check each attention call. With `-Fast`, add `-VaeThreads 1` to match the default CPU decoder. [What these checks cover](docs/how-it-works.md#attention-repeatability).
 
 `text_log.json`, `dit_log.json` and `vae_log.json` in the output folder record each stage's loading time and the time of each image.
 
@@ -120,9 +121,58 @@ The source image is fitted to the requested size using a centered crop when aspe
 
 ## Measured
 
+### Fast mode
+
+Use `-Fast` to keep all 42 feed-forward network (FFN) sessions loaded across steps. This also uses up to four threads for the CPU decoder. The 512 frame can fall back to grouped workers when free physical memory is low. See [memory requirements](docs/how-it-works.md#memory-and-decoding).
+
+```powershell
+pwsh -NoProfile -File .\gen.ps1 -Items .\examples\cafe.json -Out .\outputs\cafe -Size 1024 -Fast
+```
+
+#### NPU activity
+
+The gaps between groups of layers shrink when the feed-forward sessions stay loaded. In these two 1024×1024 traces, time from the first to the last NPU activity dropped from **123.6 to 78.1 seconds**. Peak shared memory for the active transformer process rose from **5.66 to 7.07 GiB**. Both runs produced the same PNG.
+
+![NPU Compute and shared memory for the default 12 workers and a single process reusing the FFN sessions](docs/images/ffn-reuse.png)
+
+[日本語のグラフ](docs/images/ffn-reuse-ja.png) · [Samples (CSV)](docs/measurements/ffn-reuse.csv) · [Measurement method](docs/how-it-works.md#measuring-npu-activity)
+
+These traces cover the transformer stage. The full timings below include the text stage (a cache lookup for repeated prompts), model loading and image decoding.
+
+#### 1024×1024 with cached text
+
+The previous default is commit `b2e6d23`. Each row is one pair of single-image runs with the same text embedding, model files and NPU decoder. Time includes the entire `gen.ps1` invocation, from launching PowerShell to exit. A new prompt takes additional time to load and run the text encoder.
+
+| Prompt | First run | Previous default | `-Fast` | Time saved |
+|---|---|---:|---:|---:|
+| `short-mug`, seed 7 | `-Fast` | 172.96 s | 106.88 s | 38.2% |
+| `cafe-board`, seed 1234 | Previous default | 197.13 s | 98.94 s | 49.8% |
+| **Mean** | | **185.05 s** | **102.91 s** | **44.4%** |
+
+Windows Search was active during the `cafe-board` run on `b2e6d23`. That run took 197.13 s, compared with 160.02 to 165.32 s in earlier tests of the same prompt. The small sample and varying background load limit how well the percentage savings predict other runs.
+
+Mean session creation time in the transformer fell from 62.9 to 17.1 s. The two final latent files and two PNGs matched the previous default byte for byte. The 1024×1024 NPU decoder also starts faster without `-Fast`. These end-to-end timings include both changes. [How the sessions are reused](docs/how-it-works.md#reusing-ffn-sessions).
+
+With an empty output folder and no cached text embedding, one additional `cafe-board` run took 144.27 s with `-Fast`. This included 46.38 s for text encoding. Its PNG matched the cached run. NPU counters were sampled during this run.
+
+#### CPU decoding
+
+On the CPU, `-Fast` leaves the image-to-image encoder at its previous thread count and uses up to four threads for decoding. An explicit `-VaeThreads` sets both counts. Use `-Fast -VaeThreads 1` to keep the single-threaded decoder. Small rounding differences in the decoded pixels are possible.
+
+The table measures only the CPU decoder stage, including process startup, on identical saved latents. Each 512×512 cell is the mean of two runs. Other cells are single runs. The largest difference was one level in an 8-bit channel.
+
+| Image | 1 thread | 4 threads | Changed pixels |
+|---|---:|---:|---:|
+| 512×512 mug | 16.91 s | 10.32 s | 7 / 262,144 |
+| 640×384 mug | 15.98 s | 9.18 s | 10 / 245,760 |
+| 640×384 image-to-image, strength 0.90 | 20.28 s | 9.06 s | 5 / 245,760 |
+| 768×1280 café | 65.61 s | 32.63 s | 20 / 983,040 |
+
+The following tables describe earlier versions. Each comparison has its own baseline.
+
 ### Parallel session loading
 
-Use `-DitExtra '--load-threads 4'` to load attention and FFN sessions with up to four threads in each grouped worker. The option uses the ORT 1.27.0 library from Ryzen AI 1.8.0 directly. No C++ compiler is needed. Use a value from 1 to 4. The single-process 512 path keeps its sessions across steps and always loads serially.
+Without `-Fast`, use `-DitExtra '--load-threads 4'` to load attention and FFN sessions with up to four threads in each grouped worker. The option uses the ORT 1.27.0 library from Ryzen AI 1.8.0 directly. No C++ compiler is needed. Use a value from 1 to 4. The standard 512 path that can fit all 84 sessions in memory loads them serially.
 
 | 1024×1024 | Default, 1 thread | 4 threads | Time saved |
 |---|---:|---:|---:|
@@ -238,6 +288,7 @@ The finished parts are in `rebuild\final` (same layout as the Hugging Face repos
 | `examples/` | Prompt lists used above, and prompts at the token limits |
 | `validation/` | Output comparison, worker tests and manifest checks |
 | `docs/how-it-works.md` | Technical notes |
+| `docs/measurements/ffn-reuse.csv` | Samples for the [NPU activity graphs](#npu-activity) |
 
 ## License
 

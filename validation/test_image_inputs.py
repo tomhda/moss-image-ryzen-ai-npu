@@ -11,7 +11,7 @@ import torch
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'src'))
 import layer_hd
 import layer_var
-from image_latents import load_initial, pack_latent, set_strength, unpack_latent
+from image_latents import fast_schedule, load_initial, pack_latent, set_strength, unpack_latent
 from resolution import latent_grid
 from prepost import _RoPE
 
@@ -83,6 +83,35 @@ class ImageConditioningTests(unittest.TestCase):
         for v in (0, -.2, 1.1, float('nan'), float('inf')):
             with self.assertRaises(ValueError):
                 set_strength(sch, v)
+
+    def test_fast_schedule_matches_moss_euler(self):
+        from diffusers import FlowMatchEulerDiscreteScheduler
+
+        # Reference sigmas produced by MOSSImageScheduler().set_timesteps(4).
+        full = [1., 0.9099999666213989, 0.7170000076293945, 0.024000002071261406]
+        rng = torch.Generator().manual_seed(31)
+        for strength in (None, 1., .96, .91, .90, .717, .57, .024, .01, .34567885):
+            ref = FlowMatchEulerDiscreteScheduler()
+            ref.set_timesteps(sigmas=full)
+            begin = set_strength(ref, strength)
+            sigmas, times = fast_schedule(strength)
+            self.assertTrue(torch.equal(sigmas, ref.sigmas[begin:]))
+            self.assertTrue(torch.equal(times, ref.timesteps[begin:]))
+            x = torch.randn((1, 128, 5, 7), generator=rng)
+            y = x.clone()
+            if strength is not None:
+                source = torch.randn(x.shape, generator=rng)
+                x = sigmas[0] * x + (1.0 - sigmas[0]) * source
+                y = ref.scale_noise(source, times[:1], y)
+                self.assertTrue(torch.equal(x, y))
+            for i, ts in enumerate(times):
+                velocity = torch.randn(x.shape, generator=rng)
+                x = x + (sigmas[i + 1] - sigmas[i]) * velocity
+                y = ref.step(velocity, ts, y).prev_sample
+                self.assertTrue(torch.equal(x, y))
+        for strength in (0, -.25, 2, float('nan')):
+            with self.assertRaises(ValueError):
+                fast_schedule(strength)
 
     def test_reject_stale_or_bad_latent(self):
         with tempfile.TemporaryDirectory() as folder:

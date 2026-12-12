@@ -11,6 +11,7 @@ import numpy as np
 SRC = Path(__file__).resolve().parents[1] / 'src'
 sys.path.insert(0, str(SRC))
 import dit_runtime as dd
+from dit_reuse import ReusedFFN, reuse_plan
 import layer_hd
 import layer_var
 
@@ -154,6 +155,82 @@ class WorkerTests(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, 'bad part'):
                 dd.create_sessions(range(21), opts)
             self.assertLessEqual(native.return_value.open.call_count, 4)
+
+    def test_reuse_memory_boundaries(self):
+        self.assertIsNone(reuse_plan(512, 10599))
+        self.assertEqual(reuse_plan(512, 10600), (7, 10600))
+        self.assertEqual(reuse_plan(1024, 14600), (4, 11000))
+
+    def test_reuse_session_lifetimes(self):
+        import weakref
+
+        class Session:
+            pass
+
+        for size, threads in [(512, 1), (1024, 4)]:
+            opts = SimpleNamespace(size=size, load_threads=threads, verify_attention=True)
+            with patch.object(dd.cfg, 'parts_root', return_value=Path('parts')), \
+                    patch.object(dd, 'custom_op', return_value=Path('plugin.dll')), \
+                    patch('ort_dd.Runtime') as native, \
+                    patch.object(dd, 'mem_snapshot', return_value={'avail_mb': 12000}):
+                native.return_value.open.side_effect = lambda *args: Session()
+                cache = ReusedFFN(opts)
+                saved = {k: v for k, v in cache.sessions.items() if k.endswith(':T')}
+                self.assertEqual(len(saved), 42)
+                width, _ = reuse_plan(size, 12000)
+                for step in range(4):
+                    for lo in range(0, 42, width):
+                        indices = list(range(lo, min(lo + width, 42)))
+                        with cache.group(indices) as active:
+                            self.assertEqual(len(active), 42 + len(indices))
+                            for layer in indices:
+                                tag = f'{layer}:A'
+                                self.assertIsInstance(active[tag], dd.CheckedAttention)
+                                self.assertIs(active[f'{layer}:T'], saved[f'{layer}:T'])
+                            refs = [weakref.ref(active[f'{layer}:A'].session) for layer in indices]
+                        self.assertEqual(cache.sessions, saved)
+                        self.assertTrue(all(ref() is None for ref in refs))
+                self.assertEqual(cache.stats['ffn_sessions'], 42)
+                self.assertEqual(cache.stats['attention_sessions'], 168)
+                self.assertEqual(native.return_value.open.call_count, 210)
+
+    def test_reuse_stops_on_low_memory_and_releases_attention_on_error(self):
+        opts = SimpleNamespace(size=512, load_threads=1, verify_attention=False)
+        with patch.object(dd.cfg, 'parts_root', return_value=Path('parts')), \
+                patch.object(dd, 'custom_op', return_value=Path('plugin.dll')), \
+                patch('ort_dd.Runtime') as native, \
+                patch.object(dd, 'mem_snapshot', return_value={'avail_mb': 12000}) as mem:
+            cache = ReusedFFN(opts)
+            with self.assertRaisesRegex(RuntimeError, 'inference'):
+                with cache.group([0, 1]):
+                    raise RuntimeError('inference failed')
+            self.assertEqual(len(cache.sessions), 42)
+            self.assertTrue(all(k.endswith(':T') for k in cache.sessions))
+            calls = native.return_value.open.call_count
+            mem.return_value = {'avail_mb': 2559}
+            with self.assertRaisesRegex(RuntimeError, '2.5 GiB'):
+                with cache.group([2, 3]):
+                    self.fail('should not run')
+            self.assertEqual(native.return_value.open.call_count, calls)
+
+    def test_npu_decoder_session_options(self):
+        from stage_vae_npu import make_session
+
+        mock = Mock()
+        mock.get_ep_devices.return_value = [SimpleNamespace(ep_name=dd.EP_NAME)]
+        with patch.dict(sys.modules, {'onnxruntime': mock}), \
+                patch.object(dd, 'register_dd'), \
+                patch.object(dd, 'custom_op', return_value=Path('plugin.dll')), \
+                patch.object(dd.cfg, 'genai_sd', return_value=Path('sdk')), \
+                patch.object(dd.cfg, 'klein_vae_dd', return_value=Path('klein')), \
+                patch.dict('os.environ', {}):
+            make_session(3)
+        opt = mock.SessionOptions.return_value
+        self.assertEqual((opt.intra_op_num_threads, opt.inter_op_num_threads), (3, 1))
+        opt.add_provider_for_devices.assert_called_once_with(mock.get_ep_devices.return_value, {
+            'dd_cache': 'klein/cache', 'onnx_custom_ops_const_key': '', 'compile_fusion_rt': '0'})
+        opt.add_provider.assert_called_once_with('CPUExecutionProvider', {})
+        mock.InferenceSession.assert_called_once_with(str(Path('klein/replaced.onnx')), sess_options=opt)
 
     def test_low_memory_stops_session_creation(self):
         opts = SimpleNamespace(intra=2, no_spin=False, no_arena=False, size=1024)

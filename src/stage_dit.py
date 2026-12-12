@@ -3,6 +3,8 @@
 worker は実行ごとの一時フォルダを使い、run_id で今回の分だけ受け取る。"""
 from __future__ import annotations
 import argparse, hashlib, json, os, sys, time
+from contextlib import nullcontext
+from functools import lru_cache
 from pathlib import Path
 import numpy as np
 import torch
@@ -13,7 +15,7 @@ import layer_hd as lh
 from moss_model import load_pipeline_module
 import npu_config as cfg
 from resolution import latent_grid
-from image_latents import load_initial, set_strength
+from image_latents import fast_schedule, load_initial, set_strength
 
 def cpu_seconds() -> float:
     t = os.times()
@@ -35,6 +37,8 @@ def main():
     ap.add_argument('--out', required=True)
     ap.add_argument('--intra', type=int, default=2)
     ap.add_argument('--load-threads', type=int, choices=range(1, 5), default=1)
+    ap.add_argument('--reuse-ffn', action='store_true',
+                    help='Retain all FFNs between steps and replace only the attention sessions')
     ap.add_argument('--no-spin', action='store_true')
     ap.add_argument('--no-arena', action='store_true')
     ap.add_argument('--verify-attention', action='store_true', help='Repeat each attention call and check its output')
@@ -47,6 +51,8 @@ def main():
     ap.add_argument('--run-id', required=True)
     ap.add_argument('--_reexec', action='store_true')
     a = ap.parse_args()
+    if a.reuse_ffn and a.group != 'auto':
+        ap.error('--reuse-ffn requires --group auto')
     t_start = time.perf_counter(); c_start = cpu_seconds()
     worker_cpu_total = 0.0
     try:
@@ -77,24 +83,48 @@ def main():
                 if L not in _rope_cache:
                     _rope_cache[L] = rope_tables(gen, L, height, width)
                 return _rope_cache[L]
-            def consts_for_key(e):
-                sin, cos = tables_for(int(e['tokens']))
-                return (lv if a.size == 512 else lh).consts_for(sin, cos, int(e['tokens']))
-            sch0 = make_scheduler()
-            start = set_strength(sch0, a.strength)
-            timesteps = sch0.timesteps[start:].tolist()
+
+            @lru_cache(maxsize=1)
+            def constants_for(length):
+                sin, cos = tables_for(length)
+                return LAYER.consts_for(sin, cos, length)
+
+            reuse_layout = None
+            if a.reuse_ffn:
+                from dit_reuse import ReusedFFN, reuse_plan
+                reuse_layout = reuse_plan(a.size, dd.mem_snapshot().get('avail_mb') or 0)
+                if reuse_layout is None:
+                    print('Insufficient free memory for FFN reuse, using grouped workers', flush=True)
+            if reuse_layout is not None:
+                sigmas, times = fast_schedule(a.strength)
+                timesteps = times.tolist()
+            else:
+                sch0 = make_scheduler()
+                start = set_strength(sch0, a.strength)
+                timesteps = sch0.timesteps[start:].tolist()
+                sigmas = sch0.sigmas[start:]
             log['strength'] = a.strength
-            log['sigmas'] = sch0.sigmas[start:].tolist()
+            log['sigmas'] = sigmas.tolist()
             print(f"scheduler timesteps {timesteps} sigmas {log['sigmas']}", flush=True)
             layers = list(range(42))
             sessions, sess_s = None, 0.0
             avail_now = dd.mem_snapshot().get('avail_mb') or 0
-            largest, per_pair_mb, need_mb = dd.group_plan(a.size, a.group, avail_now)
+            reuse = None
+            if reuse_layout is not None:
+                largest, need_mb = reuse_layout
+                layout = f'42 FFNs and up to {largest} attention sessions'
+            else:
+                largest, per_pair_mb, need_mb = dd.group_plan(a.size, a.group, avail_now)
+                layout = f'largest_group_pairs {largest} per_pair {per_pair_mb}MB'
             groups = [layers[i:i + largest] for i in range(0, len(layers), largest)]
             grouped = len(groups) > 1
-            print(f'memory check: largest_group_pairs {largest} per_pair {per_pair_mb}MB need {need_mb:.0f}MB avail {avail_now:.0f}MB', flush=True)
+            print(f'memory check: {layout} need {need_mb:.0f}MB avail {avail_now:.0f}MB', flush=True)
             if avail_now < need_mb:
-                raise SystemExit(f'メモリ不足: 空き {avail_now:.0f}MB < 見込み {need_mb:.0f}MB (最大組 {largest} 組 x {per_pair_mb}MB + 予備 1024MB)')
+                raise SystemExit(f'メモリ不足: 空き {avail_now:.0f}MB < 見込み {need_mb:.0f}MB ({layout})')
+            if reuse_layout is not None:
+                reuse = ReusedFFN(a)
+                log['reuse'] = reuse.stats
+                print('FFN sessions ready', reuse.stats, flush=True)
             if not grouped:
                 sessions, each, sess_s, fail_at = dd.create_sessions(layers, a, resident=True)
                 if sessions is None:
@@ -124,7 +154,8 @@ def main():
             if sessions is not None:
                 print(f'sessions all created {sess_s:.2f}s mem {dd.mem_snapshot()}', flush=True)
             log.update({'session_s': sess_s, 'timesteps': timesteps,
-                        'config': {**log['config'], 'load_threads': a.load_threads if grouped else 1, 'grouped': grouped, 'groups': [len(g) for g in groups]}})
+                        'config': {**log['config'], 'load_threads': a.load_threads if grouped else 1, 'grouped': grouped,
+                                   'reuse_ffn': reuse is not None, 'groups': [len(g) for g in groups]}})
             lat_dir = out / 'latents'; lat_dir.mkdir(parents=True, exist_ok=True)
             run_dir = out / '.run' / a.run_id / 'worker'
             run_dir.mkdir(parents=True, exist_ok=True)
@@ -135,8 +166,10 @@ def main():
                     embeds = f.get_tensor('last_hidden_state')[None]
                 g = torch.Generator('cpu').manual_seed(int(e['seed']))
                 lat = torch.randn((1, 128, height, width), generator=g, dtype=torch.float32)
-                sch = make_scheduler()
-                if initial is not None:
+                sch = None if reuse is not None else make_scheduler()
+                if initial is not None and reuse is not None:
+                    lat = sigmas[0] * lat + (1.0 - sigmas[0]) * initial
+                elif initial is not None:
                     first = set_strength(sch, a.strength)
                     lat = sch.scale_noise(initial, sch.timesteps[first:first + 1], lat)
                 states[f"{e['id']}_s{e['seed']}"] = {'entry': e, 'embeds': embeds, 'lat': lat, 'sch': sch, 'wall': 0.0}
@@ -149,18 +182,23 @@ def main():
                     xs[f"{e['id']}_s{e['seed']}"] = x0_t.numpy().astype(np.float32, copy=False)
                     modss[f"{e['id']}_s{e['seed']}"] = rn.mods_of(mod_t.numpy().astype(np.float32))
                     heads[f"{e['id']}_s{e['seed']}"] = head_t
-                if not grouped:
-                    for e in entries:
-                        t0 = time.perf_counter()
-                        cur = xs[f"{e['id']}_s{e['seed']}"]
-                        constants = consts_for_key(e)
-                        for l in layers:
-                            cur, _, _ = RUN_LAYER(sessions, l, cur, modss[f"{e['id']}_s{e['seed']}"], constants)
-                        vel_t = rn.postprocess_np(gen, torch.from_numpy(cur), heads[f"{e['id']}_s{e['seed']}"], height=height, width=width)
-                        st = states[f"{e['id']}_s{e['seed']}"]
-                        st['lat'] = st['sch'].step(vel_t, torch.tensor(ts), st['lat'], return_dict=False)[0].float()
-                        st['wall'] += time.perf_counter() - t0
-                        print(f"dit {e['id']} step {step_idx} done", flush=True)
+                if not grouped or reuse is not None:
+                    for grp in groups:
+                        batch = reuse.group(grp) if reuse is not None else nullcontext(sessions)
+                        with batch as active:
+                            for key, st in states.items():
+                                t0 = time.perf_counter()
+                                cur = xs[key]
+                                constants = constants_for(int(st['entry']['tokens']))
+                                for l in grp:
+                                    cur, _, _ = RUN_LAYER(active, l, cur, modss[key], constants)
+                                    if reuse is not None:
+                                        reuse.sample()
+                                xs[key] = cur
+                                st['wall'] += time.perf_counter() - t0
+                        if reuse is not None:
+                            print(f"reuse step {step_idx} L{grp[0]}-{grp[-1]} free {dd.mem_snapshot()['avail_mb']:.0f}", flush=True)
+                    curs = xs
                 else:
                     curs = dict(xs)
                     import subprocess
@@ -225,12 +263,16 @@ def main():
                         z.close()
                         if a.size == 1024:
                             win.unlink(missing_ok=True); wout.unlink(missing_ok=True)
-                    for e in entries:
-                        t0 = time.perf_counter()
-                        vel_t = rn.postprocess_np(gen, torch.from_numpy(curs[f"{e['id']}_s{e['seed']}"]), heads[f"{e['id']}_s{e['seed']}"], height=height, width=width)
-                        st = states[f"{e['id']}_s{e['seed']}"]
+                for key, st in states.items():
+                    t0 = time.perf_counter()
+                    vel_t = rn.postprocess_np(gen, torch.from_numpy(curs[key]), heads[key], height=height, width=width)
+                    if reuse is not None:
+                        # All samples share the fp32 Euler interval, including an optional partial first step.
+                        st['lat'] = st['lat'] + (sigmas[step_idx + 1] - sigmas[step_idx]) * vel_t
+                    else:
                         st['lat'] = st['sch'].step(vel_t, torch.tensor(ts), st['lat'], return_dict=False)[0].float()
-                        st['wall'] += time.perf_counter() - t0
+                    st['wall'] += time.perf_counter() - t0
+                    print(f"dit {key} step {step_idx} done", flush=True)
             log['dit_wall_s'] = round(time.perf_counter() - t_dit0, 2)
             for e in entries:
                 st = states[f"{e['id']}_s{e['seed']}"]
@@ -249,6 +291,8 @@ def main():
                 if len(timesteps) == 4:
                     log['items'][-1]['wall_4steps_s'] = round(st['wall'], 2)
                 print(f'dit saved {name} finite True', flush=True)
+            if reuse is not None:
+                log['session_s'] = round(reuse.stats['create_s'], 3)
             if sessions is not None:
                 rn.release_sessions(sessions)
             log['mem_final'] = dd.mem_snapshot()

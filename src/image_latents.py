@@ -35,6 +35,25 @@ def load_initial(out, run_id, height, width):
 
 
 def set_strength(scheduler, strength):
+    """Keep the upstream scheduler at its selected start for the default runtime."""
+    idx = _start_at(scheduler.sigmas, scheduler.timesteps, strength, scheduler.config.num_train_timesteps)
+    if strength is not None:
+        scheduler.set_begin_index(idx)
+    return idx
+
+
+def fast_schedule(strength):
+    """The pinned four-step MOSS model uses training grid points 1000, 910, 717 and 24."""
+    # Recreate the original fp32 grid. Dividing the rounded timestep by 1000
+    # would give a different float at 910 and 24.
+    grid = torch.linspace(1.0, 0.001, 1000, dtype=torch.float32)
+    sigmas = torch.cat((grid[[0, 90, 283, 976]], torch.zeros(1, dtype=torch.float32)))
+    timesteps = sigmas[:-1] * 1000
+    start = _start_at(sigmas, timesteps, strength, 1000)
+    return sigmas[start:], timesteps[start:]
+
+
+def _start_at(sigmas, timesteps, strength, total):
     """Start at the requested flow noise level, retaining each lower MOSS step."""
     if strength is None:
         return 0
@@ -42,14 +61,13 @@ def set_strength(scheduler, strength):
         raise ValueError('Strength must be greater than 0 and at most 1')
     # Pick the interval [next sigma, current sigma] containing the start.
     sigma = float(np.float32(strength))
-    for level in scheduler.sigmas[:-1].tolist():
+    for level in sigmas[:-1].tolist():
         if abs(level - sigma) <= 1e-7:
             sigma = level
             break
-    idx = int((scheduler.sigmas[:-1] >= sigma).sum()) - 1
+    idx = int((sigmas[:-1] >= sigma).sum()) - 1
     if idx < 0:
         raise ValueError('Strength is outside the schedule')
-    scheduler.sigmas[idx] = sigma
-    scheduler.timesteps[idx] = sigma * scheduler.config.num_train_timesteps
-    scheduler.set_begin_index(idx)
+    sigmas[idx] = sigma
+    timesteps[idx] = sigma * total
     return idx

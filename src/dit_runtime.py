@@ -37,7 +37,7 @@ def register_dd():
     _dd_registered = True
 
 
-def dd_session_dir(dd_dir: Path, onnx_name: str, intra=2, no_spin=False, no_arena=False):
+def dd_session_dir(dd_dir: Path, onnx_name: str, intra=2, no_spin=False, no_arena=False, *, cpu_fallback=False):
     """dd_dir 直下の onnx を開く。compile_fusion_rt は 0 のまま開く。"""
     import onnxruntime as ort
     register_dd()
@@ -53,6 +53,10 @@ def dd_session_dir(dd_dir: Path, onnx_name: str, intra=2, no_spin=False, no_aren
         so.enable_mem_pattern = False
     so.add_provider_for_devices([d for d in ort.get_ep_devices() if d.ep_name == EP_NAME], {
         'dd_cache': (dd_dir / 'cache').as_posix(), 'onnx_custom_ops_const_key': '', 'compile_fusion_rt': '0'})
+    if cpu_fallback:
+        if intra:
+            so.inter_op_num_threads = 1
+        so.add_provider('CPUExecutionProvider', {})
     so.register_custom_ops_library(str(custom_op()))
     return ort.InferenceSession(str(dd_dir / onnx_name), sess_options=so)
 
