@@ -4,8 +4,7 @@ from __future__ import annotations
 import argparse, hashlib, json, os, sys, time
 from pathlib import Path
 import numpy as np
-import stage_dit as sd
-import prepost as rn
+import dit_runtime as dd
 import layer_var as lv
 import layer_hd as lh
 
@@ -19,8 +18,10 @@ def main():
     ap.add_argument('--out', required=True)
     ap.add_argument('--layers', required=True)
     ap.add_argument('--intra', type=int, default=2)
+    ap.add_argument('--load-threads', type=int, choices=range(1, 5), default=1)
     ap.add_argument('--no-spin', action='store_true')
     ap.add_argument('--no-arena', action='store_true')
+    ap.add_argument('--verify-attention', action='store_true', help='Repeat each attention call and check its output')
     ap.add_argument('--size', type=int, choices=[512, 1024], default=512)
     ap.add_argument('--run-id', required=True)
     a = ap.parse_args()
@@ -31,6 +32,9 @@ def main():
     if a.run_id not in Path(a.inp).name or a.run_id not in Path(a.out).name:
         raise SystemExit('run_id が入出力名に含まれていない')
     t_start = time.perf_counter(); c_start = cpu_seconds()
+    if a.load_threads > 1:
+        from ort_dd import prefer_fast_cores
+        prefer_fast_cores()
     layer_mod = lv if a.size == 512 else lh
     run_layer = lv.run_layer_var if a.size == 512 else lh.run_layer_hd
     lo, hi = a.layers.split('-'); layers = list(range(int(lo), int(hi) + 1))
@@ -39,12 +43,11 @@ def main():
     consts_by_i = {}
     for i in range(n):
         L_i = int(z[f'L{i}'])
-        consts_by_i[i] = layer_mod.consts_for(z[f'sin{i}'].astype(np.float32), z[f'cos{i}'].astype(np.float32), L_i)
-    curs = {i: z[f'cur{i}'].astype(np.float32) for i in range(n)}
-    mods = {i: {nm: z[f'mod{i}_{nm}'].astype(np.float32) for nm in rn.BLOCK_MODS} for i in range(n)}
+        consts_by_i[i] = layer_mod.consts_for(z[f'sin{i}'], z[f'cos{i}'], L_i)
+    curs = {i: z[f'cur{i}'].astype(np.float32, copy=False) for i in range(n)}
+    mods = {i: {nm: z[f'mod{i}_{nm}'].astype(np.float32) for nm in dd.BLOCK_MODS} for i in range(n)}
     z.close()
-    opts = argparse.Namespace(intra=a.intra, no_spin=a.no_spin, no_arena=a.no_arena, size=a.size)
-    sessions, each, ss, fail = sd.create_sessions_p5(layers, opts)
+    sessions, each, ss, fail = dd.create_sessions(layers, a)
     if sessions is None:
         raise SystemExit(f'worker create failed at {fail}')
     print(f'worker size {a.size} layers {layers[0]}-{layers[-1]} created {ss:.2f}s', flush=True)

@@ -1,58 +1,17 @@
-"""DiT の前処理・後処理（fp32）と DD セッションの共通処理。
+"""DiT の前処理・後処理（fp32）。
 
 前/後処理の式は公式 pipeline と同じ。重みは利用者の MOSS フォルダの transformer から読む。
 """
 from __future__ import annotations
-import ctypes, gc, os, time
-from pathlib import Path
+import gc
 import numpy as np
 import torch
 from torch import nn
 from torch.nn import functional as F
 import npu_config as cfg
+from dit_runtime import BLOCK_MODS
 
-EP_NAME = 'RyzenAILightExecutionProvider'
 DIM, FFN, HEADS, HEAD_DIM = 3072, 8192, 24, 128
-BLOCK_MODS = ('shift_a', 'scale_a', 'gate_a', 'shift_f', 'scale_f', 'gate_f')
-_dd_registered = False
-
-def custom_op() -> Path:
-    return cfg.ryzen_dll()
-
-def register_dd():
-    global _dd_registered
-    if _dd_registered:
-        return
-    import onnxruntime as ort
-    dll = custom_op()
-    os.add_dll_directory(str(dll.parent))
-    ctypes.CDLL(str(dll))
-    prev = os.getcwd()
-    try:
-        os.chdir(dll.parent)
-        ort.register_execution_provider_library(EP_NAME, str(dll))
-    finally:
-        os.chdir(prev)
-    _dd_registered = True
-
-def dd_session_dir(dd_dir: Path, onnx_name: str, intra=2, no_spin=False, no_arena=False):
-    """dd_dir 直下の onnx を開く。compile_fusion_rt は 0 のまま開く。"""
-    import onnxruntime as ort
-    register_dd()
-    so = ort.SessionOptions()
-    so.graph_optimization_level = ort.GraphOptimizationLevel.ORT_DISABLE_ALL
-    if intra:
-        so.intra_op_num_threads = intra
-    if no_spin:
-        so.add_session_config_entry('session.intra_op.allow_spinning', '0')
-        so.add_session_config_entry('session.inter_op.allow_spinning', '0')
-    if no_arena:
-        so.enable_cpu_mem_arena = False
-        so.enable_mem_pattern = False
-    so.add_provider_for_devices([d for d in ort.get_ep_devices() if d.ep_name == EP_NAME], {
-        'dd_cache': (dd_dir / 'cache').as_posix(), 'onnx_custom_ops_const_key': '', 'compile_fusion_rt': '0'})
-    so.register_custom_ops_library(str(custom_op()))
-    return ort.InferenceSession(str(dd_dir / onnx_name), sess_options=so)
 
 # ---------- pipeline の式 (fp32) ----------
 def _situ(hidden, gate):
@@ -204,27 +163,8 @@ def postprocess_np(gen, block41_out_t, head_t, height=32, width=32):
     x = gen['final_linear'](x)
     return x.transpose(1, 2).reshape(1, -1, height, width)
 
-def mem_snapshot():
-    try:
-        import psutil
-        mi = psutil.Process().memory_info()
-        vm = psutil.virtual_memory()
-        d = {'rss_mb': mi.rss/2**20, 'private_mb': (mi.private/2**20 if hasattr(mi,'private') else None),
-             'avail_mb': vm.available/2**20, 'peak_wset_mb': (mi.peak_wset/2**20 if hasattr(mi,'peak_wset') else None)}
-        return d
-    except Exception as e:
-        return {'error': str(e)}
-
 def mods_of(modulation_np):
     return {nm: np.ascontiguousarray(modulation_np[:, i:i+1]).astype(np.float32) for i, nm in enumerate(BLOCK_MODS)}
-
-_max_run = [0.0]
-def run_timed(sess, out_names, feeds):
-    t = time.perf_counter()
-    r = sess.run(out_names, feeds)
-    dt = (time.perf_counter() - t) * 1000
-    _max_run[0] = max(_max_run[0], dt)
-    return dict(zip(out_names, r)), dt
 
 def release_sessions(sessions):
     try:

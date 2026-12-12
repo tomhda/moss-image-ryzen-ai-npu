@@ -1,6 +1,6 @@
 # MOSS-Image-SFT 4-step on the AMD Ryzen AI NPU
 
-AMD Ryzen AI NPU (XDNA 2) port of the [MOSS-Image-SFT](https://huggingface.co/OpenMOSS-Team/MOSS-Image-SFT) 4-step text-to-image model ([akhaliq/MOSS-Image-SFT-4-steps](https://huggingface.co/akhaliq/MOSS-Image-SFT-4-steps) LoRA merged). Supported image sizes: 512×512 and 1024×1024. Unofficial; see [NOTICE.md](NOTICE.md).
+AMD Ryzen AI NPU (XDNA 2) port of the [MOSS-Image-SFT](https://huggingface.co/OpenMOSS-Team/MOSS-Image-SFT) 4-step text-to-image model ([akhaliq/MOSS-Image-SFT-4-steps](https://huggingface.co/akhaliq/MOSS-Image-SFT-4-steps) LoRA merged). Generate square or rectangular images with up to 1,048,576 pixels. [Image-to-image](#image-to-image) is experimental. Unofficial; see [NOTICE.md](NOTICE.md).
 
 This repository holds the setup, generation and conversion scripts. The NPU model files are on Hugging Face ([Tomoali/MOSS-Image-SFT-4-steps-ryzen-ai-npu](https://huggingface.co/Tomoali/MOSS-Image-SFT-4-steps-ryzen-ai-npu)) and are downloaded by `setup.ps1`.
 
@@ -14,7 +14,7 @@ This repository holds the setup, generation and conversion scripts. The NPU mode
 |---|---|---|
 | Text encoder (Qwen3.5, bf16) | CPU, 1 thread | Prompts of 1–192 tokens at 512², 1–256 at 1024², counting the chat template |
 | Diffusion transformer (42 blocks, 4 steps) | NPU | Matrix products, attention and RoPE on the NPU in BFP16. Normalization, modulation, residual adds and part of the FFN activation stay on the CPU |
-| VAE decoder at 512² | CPU, 1 thread | The decoder of MOSS-Image-SFT, fp32 |
+| VAE encoder for image-to-image and decoder for sizes other than 1024×1024 | CPU, 1 thread by default | MOSS-Image-SFT, fp32 |
 | VAE decoder at 1024² | NPU | AMD's compiled FLUX.2 decoder from [amd/FLUX.2-klein-4B-amdnpu](https://huggingface.co/amd/FLUX.2-klein-4B-amdnpu). `-Vae cpu` uses the MOSS decoder instead |
 
 Each stage runs in its own process. The transformer blocks were converted with the DynamicDispatch tools of Ryzen AI Software 1.8.0, the same tools AMD uses for its FLUX.2-klein and SD 3.5 NPU releases. How the model was fitted to them is in [docs/how-it-works.md](docs/how-it-works.md).
@@ -25,8 +25,7 @@ Each stage runs in its own process. The transformer blocks were converted with t
 |---|---|
 | Processor | AMD Ryzen AI 7 PRO 350 (8 cores, 16 threads) |
 | Memory | 32 GB |
-| OS | Windows 11 Home, build 26200 |
-| NPU driver | 32.0.203.329 |
+| Windows 11 Home build / NPU driver | 26300 / 32.0.20102.4480, previously 26200 / 32.0.203.329 |
 | Ryzen AI Software | 1.8.0 |
 
 All results below come from this one machine. Other XDNA 2 processors, machines with 16 GB of memory and other NPU driver versions have not been tried.
@@ -76,19 +75,91 @@ The image is written to `<Out>\<id>_s<seed>.png`. The same folder gets the final
 
 | Option | Values |
 |---|---|
-| `-Size` | `512` (default) or `1024` |
-| `-Vae` | `cpu` or `npu`. Default: `cpu` at 512², `npu` at 1024². The NPU decoder only works at 1024² |
-| `-TextThreads`, `-VaeThreads` | CPU threads for the text encoder and the CPU decoder. Default 1 |
+| `-Size` | `512` (default) or `1024` for a square. With explicit dimensions it selects the attention frame |
+| `-Width`, `-Height` | Supply both in pixels. Each must be a positive multiple of 16. See [rectangular images](#rectangular-images) |
+| `-InitImage`, `-Strength` | Initial image shared by all prompts, and its starting noise level, `0 < strength ≤ 1` (default 0.90) |
+| `-DitExtra '--load-threads 4'` | Load sessions in parallel in grouped workers. Default 1. See [measurements](#parallel-session-loading) |
+| `-Vae` | `cpu` or `npu`. The NPU decoder is the default at 1024×1024 and only works at that size. Other sizes use the CPU |
+| `-TextThreads`, `-VaeThreads` | CPU threads for the text encoder and the CPU VAE. Default 1 |
+| `-DitExtra '--verify-attention'` | Optional [attention repeatability check](docs/how-it-works.md#attention-repeatability). Adds extra NPU calls. Off by default |
 
 Exit codes: `0` all images done, `3` some prompts were longer than the limit and skipped (`SKIP id=... tokens=...`; the others are done), `2` bad input or the output folder is in use by another run, anything else a failure. A run never reuses images from an earlier run in the same folder.
 
-Put several prompts in one items file: loading the text encoder and creating the NPU sessions take the same time whatever the number of images, so they are paid once per run.
+Putting several prompts in one items file shares the cost of loading the text encoder and creating NPU sessions. When repeatedly running a 512×512 group on driver 32.0.20102.4480, the same input sometimes produced different attention outputs. Use `-DitExtra '--verify-attention'` to check each attention call if repeatability matters.
 
 `text_log.json`, `dit_log.json` and `vae_log.json` in the output folder record each stage's loading time and the time of each image.
 
+## Rectangular images
+
+```powershell
+pwsh -NoProfile -File .\gen.ps1 -Items .\examples\one.json -Out .\outputs\wide -Width 640 -Height 384
+pwsh -NoProfile -File .\gen.ps1 -Items .\examples\cafe.json -Out .\outputs\portrait -Width 768 -Height 1280 -DitExtra '--load-threads 4'
+```
+
+The transformer generates the requested dimensions directly. The pixel count selects the smallest compatible attention frame. Up to 262,144 pixels use the 512 frame (192 text tokens). Larger images up to 1,048,576 pixels use the 1024 frame (256 text tokens). Run `setup.ps1 -Size all` to install both. An explicit `-Size` overrides automatic frame selection and must fit the requested area. Only the exact 1024×1024 output uses the NPU decoder by default. All other dimensions use the CPU decoder.
+
+## Image-to-image
+
+After the wide example above, change the mug using a new prompt and the generated PNG.
+
+```powershell
+pwsh -NoProfile -File .\gen.ps1 -Items .\examples\blue-mug.json -Out .\outputs\blue -Width 640 -Height 384 -InitImage .\outputs\wide\short-mug_s7.png -Strength 0.90
+```
+
+With the same 640×384 source, prompt and seed 7, the result depended on the starting noise level.
+
+| `-Strength` | Steps | Result |
+|---|---:|---|
+| `0.57` | 2 | The mug stayed white with black lettering. |
+| `0.90` | 3 | The mug turned blue and kept its position. The letters also turned blue. |
+| `0.96` | 4 | The blue mug had white lettering and shifted to the right. The watercolor appeared on a sheet of paper beside it. |
+
+These are observations for this prompt. [Test settings](docs/how-it-works.md#image-to-image).
+
+The source image is fitted to the requested size using a centered crop when aspect ratios differ. To avoid cropping, specify dimensions with the same aspect ratio as the source. Without dimensions the default output is 512×512. Lower strength retains more of the input. At 1 the latent starts from pure noise. The model redraws the entire image, so objects, lettering and details can change. Masked edits and instruction-based editing are outside this mode. [How it works](docs/how-it-works.md#image-to-image).
+
 ## Measured
 
-On the verified machine, default options. A run of N images takes about loading + N × per image:
+### Parallel session loading
+
+Use `-DitExtra '--load-threads 4'` to load attention and FFN sessions with up to four threads in each grouped worker. The option uses the ORT 1.27.0 library from Ryzen AI 1.8.0 directly. No C++ compiler is needed. Use a value from 1 to 4. The single-process 512 path keeps its sessions across steps and always loads serially.
+
+| 1024×1024 | Default, 1 thread | 4 threads | Time saved |
+|---|---:|---:|---:|
+| Session creation, summed across 12 workers | 52.30 s | 39.51 s | 24.4% |
+| Transformer stage including loading | 146.35 s | 139.49 s | 4.7% |
+| Complete invocation | 165.77 s | 159.27 s | 3.9% |
+
+These are the means of three paired single-image runs on build 26300, driver 32.0.20102.4480, with cached text and the NPU decoder. All 36 worker hashes, the final latent files and the PNGs matched within each pair.
+
+| Prompt | First run | Default | 4 threads |
+|---|---|---:|---:|
+| `cafe-board`, seed 1234 | Default | 165.32 s | 157.18 s |
+| `short-mug`, seed 7 | 4 threads | 171.96 s | 160.26 s |
+| `cafe-board`, seed 1234, repeated with NPU counters | 4 threads | 160.02 s | 160.37 s |
+
+In the repeat, session creation fell from 49.83 to 39.70 s, but longer layer execution and other overhead offset the gain. The mean total CPU time reported by the stages increased from 113.38 to 126.95 s across the three pairs, so parallel loading is opt-in. [Implementation and limits](docs/how-it-works.md#parallel-session-loading).
+
+The comparisons below were timed separately. Use the matched baseline in each table.
+
+### Single image with cached text
+
+Elapsed time from launching `pwsh -NoProfile -File gen.ps1` to exit, including all three stages. Each cell is one run, with the same cached text embeddings and NPU parts on both versions. The baseline is `8b0e980`. Both versions ran on Windows build 26300 with NPU driver 32.0.20102.4480.
+
+| Size | Input | Baseline | Updated | Time saved |
+|---|---|---:|---:|---:|
+| 512×512 | short-mug | 126.07 s | 112.49 s | 10.8% |
+| 512×512 | cafe-board | 125.24 s | 122.45 s | 2.2% |
+| 1024×1024 | short-mug | 206.18 s | 162.27 s | 21.3% |
+| 1024×1024 | cafe-board | 184.59 s | 149.95 s | 18.8% |
+
+With the optional attention check off, the mean time fell by **6.5% at 512×512** and **20.1% at 1024×1024**. These are two paired runs per size. The savings include worker startup. At 512×512 the time inside the worker layer loops increased from 19.75 s to 23.70 s on average. These numbers apply to single images with grouped workers. Batch throughput and the single-process 512×512 path were not measured in this comparison.
+
+The two prompts were `short-mug` from [one.json](examples/one.json) (seed 7) and `cafe-board` from [repro_1024.json](examples/repro_1024.json) (seed 1234), each run alone. At 512×512 both versions used `-DitExtra '--group g2'` and the CPU decoder. At 1024×1024 both used three groups and the NPU decoder. In these four comparisons all 40 intermediate worker hashes, the final latent files and the PNG files matched. See [worker changes and checks](docs/how-it-works.md#reducing-worker-overhead).
+
+### Earlier runs with uncached prompts
+
+These measurements used the previous runtime with default options on Windows build 26200 and driver 32.0.203.329. For these runs the estimate for N images was loading + N × per image.
 
 | Size | Loading, once per run | Per image | 1 image | 5 images |
 |---|---|---|---|---|
@@ -109,7 +180,7 @@ On the verified machine, default options. A run of N images takes about loading 
 - Integrated GPU: 0% on every engine for the processes of a 1024² run, read once per second from the Windows `GPU Engine` counters per process. The NPU appears in the same counters as a separate adapter with only a Compute engine.
 - Lowest free physical memory in separate 1-image runs, sampled every 5 seconds: 2.7 GB at 512², 3.9 GB at 1024².
 - The transformer stage loads the 42 blocks as NPU sessions, about 0.35 GB each at 512² and 0.75 GB at 1024². At 512² it holds all 42 in one process when 15 GB is free and otherwise splits them into two processes of 21; at 1024² it always uses three processes of 14, one after another. Before creating the sessions it checks free memory and stops with a message if it is too low.
-- Runs with the same inputs give bit-identical latents and PNGs.
+- Repeated runs in this earlier test gave bit-identical latents and PNGs.
 
 ### Disk
 
@@ -159,13 +230,13 @@ The finished parts are in `rebuild\final` (same layout as the Hugging Face repos
 | Path | |
 |---|---|
 | `gen.ps1`, `setup.ps1`, `doctor.ps1` | Entry points (PowerShell 7) |
-| `src/` | Text, transformer and decoder stages |
+| `src/` | Text, transformer, image encoder and decoder stages |
 | `tools/convert/` | Rebuilding the NPU parts |
 | `tools/download_models.py`, `tools/make_manifest.py` | Download with hash check; manifest of the Hugging Face files |
 | `configs/example.json` | Pinned revisions and the shape of `local.json` |
 | `environments/` | Pinned packages of the two environments |
 | `examples/` | Prompt lists used above, and prompts at the token limits |
-| `validation/` | Bit-level comparison of two output folders, manifest check |
+| `validation/` | Output comparison, worker tests and manifest checks |
 | `docs/how-it-works.md` | Technical notes |
 
 ## License

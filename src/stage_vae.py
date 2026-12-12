@@ -5,6 +5,8 @@ from pathlib import Path
 import numpy as np
 import torch
 import npu_config as cfg
+from resolution import latent_grid
+from image_latents import unpack_latent
 
 def cpu_seconds() -> float:
     t = os.times()
@@ -15,10 +17,13 @@ def main():
     ap.add_argument('--out', required=True)
     ap.add_argument('--threads', type=int, default=1)
     ap.add_argument('--size', type=int, choices=[512, 1024], default=512)
+    ap.add_argument('--width', type=int)
+    ap.add_argument('--height', type=int)
     ap.add_argument('--run-id', required=True)
     a = ap.parse_args()
     t_start = time.perf_counter(); c_start = cpu_seconds()
     try:
+        grid_h, grid_w = latent_grid(a.size, a.width, a.height)
         torch.set_num_threads(a.threads)
         torch.set_grad_enabled(False)
         out = Path(a.out)
@@ -26,7 +31,8 @@ def main():
         if manifest.get('run_id') != a.run_id:
             raise SystemExit('text_manifest の run_id が違う')
         entries = manifest['items']
-        log = {'run_id': a.run_id, 'size': a.size, 'threads': a.threads, 'items': []}
+        log = {'run_id': a.run_id, 'size': a.size, 'width': grid_w * 16, 'height': grid_h * 16,
+               'threads': a.threads, 'items': []}
         if entries:
             from diffusers import AutoencoderKLFlux2
             from diffusers.image_processor import VaeImageProcessor
@@ -35,25 +41,22 @@ def main():
             load_s = time.perf_counter() - t0
             log['load_s'] = round(load_s, 2)
             print(f'vae load {load_s:.2f}s threads {torch.get_num_threads()} items {len(entries)} size {a.size}', flush=True)
-            hw = 32 if a.size == 512 else 64
             for e in entries:
                 name = f"{e['id']}_s{e['seed']}"
                 z = np.load(out / 'latents' / f'{name}.npz')
                 lat_np = z['final_latents']
-                if lat_np.shape != (1, 128, hw, hw) or lat_np.dtype != np.float32 or not bool(np.isfinite(lat_np).all()):
+                if lat_np.shape != (1, 128, grid_h, grid_w) or lat_np.dtype != np.float32 or not bool(np.isfinite(lat_np).all()):
                     raise SystemExit(f'潜在の検査に失敗: {name} shape={lat_np.shape} dtype={lat_np.dtype}')
                 lat = torch.from_numpy(lat_np.astype(np.float32))
                 t1 = time.perf_counter(); c1 = cpu_seconds()
                 with torch.no_grad():
-                    zz = lat.to(dtype=vae.dtype)
-                    bn = vae.bn; eps = vae.config.batch_norm_eps
-                    z_dn = zz * (bn.running_var + eps).sqrt().to(zz).view(1, -1, 1, 1) + bn.running_mean.to(zz).view(1, -1, 1, 1)
-                    b, c, h, w = z_dn.shape
-                    vae_in = z_dn.reshape(b, c // 4, 2, 2, h, w).permute(0, 1, 4, 2, 5, 3).reshape(b, c // 4, 2 * h, 2 * w)
+                    vae_in = unpack_latent(lat.to(dtype=vae.dtype), vae)
                     decoded = vae.decode(vae_in, return_dict=False)[0].clamp(-1, 1)
                 if not bool(torch.isfinite(decoded).all()):
                     raise SystemExit(f'デコーダ出力が有限でない: {name}')
                 img = VaeImageProcessor(vae_scale_factor=16).postprocess(decoded, output_type='pil')[0]
+                if img.size != (grid_w * 16, grid_h * 16):
+                    raise RuntimeError(f'Unexpected decoded dimensions: {img.size}')
                 img_path = out / f'{name}.png'
                 tmp_path = out / f'{name}.tmp.png'
                 img.save(tmp_path)

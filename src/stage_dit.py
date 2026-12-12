@@ -6,44 +6,23 @@ import argparse, hashlib, json, os, sys, time
 from pathlib import Path
 import numpy as np
 import torch
+import dit_runtime as dd
 import prepost as rn
 import layer_var as lv
 import layer_hd as lh
 from moss_model import load_pipeline_module
 import npu_config as cfg
+from resolution import latent_grid
+from image_latents import load_initial, set_strength
 
 def cpu_seconds() -> float:
     t = os.times()
     return t.user + t.system
 
-def create_sessions_p5(layers, opts, watch_gb=2.5):
-    size = getattr(opts, 'size', 512)
-    sessions, each = {}, {}
-    t_all = time.perf_counter()
-    for l in layers:
-        a_name = f'attn_L{l}' if size == 512 else f'attn1024_L{l}'
-        for tag, pname in ((f'{l}:A', a_name), (f'{l}:T', f'tile_nc_L{l}')):
-            t = time.perf_counter()
-            if size == 1024 and tag.endswith(':A'):
-                sessions[tag] = lh.dd_session_a1024(pname, opts.intra, opts.no_spin, opts.no_arena)
-            else:
-                sessions[tag] = lv.dd_session_var(pname, opts.intra, opts.no_spin, opts.no_arena)
-            each[tag] = time.perf_counter() - t
-            avail = rn.mem_snapshot().get('avail_mb')
-            print(f'session {tag} {pname}: {each[tag]:.2f}s avail {avail:.0f}MB' if avail else f'session {tag} {each[tag]:.2f}s', flush=True)
-            if avail is not None and avail < watch_gb * 1024:
-                print(f'AVAIL LOW {avail:.0f}MB < {watch_gb}GB at {tag}', flush=True)
-                return None, each, time.perf_counter() - t_all, l
-    return sessions, each, time.perf_counter() - t_all, None
-
-def rope_tables(gen, text_len, size=512):
-    hw = 32 if size == 512 else 64
-    rope = gen['rope_mod'](hw, hw, text_len, torch.device('cpu')).numpy()
+def rope_tables(gen, text_len, height, width):
+    rope = gen['rope_mod'](height, width, text_len, torch.device('cpu')).numpy()
     return rope[0, :, :64], rope[0, :, 64:]
 
-def consts_for_L(gen, text_len, size=512):
-    sin, cos = rope_tables(gen, text_len, size)
-    return lv.consts_for(sin, cos, text_len) if size == 512 else lh.consts_for(sin, cos, text_len)
 
 def make_scheduler():
     sch = load_pipeline_module(cfg.moss()).MOSSImageScheduler()
@@ -55,19 +34,24 @@ def main():
     ap.add_argument('--items', required=True)
     ap.add_argument('--out', required=True)
     ap.add_argument('--intra', type=int, default=2)
+    ap.add_argument('--load-threads', type=int, choices=range(1, 5), default=1)
     ap.add_argument('--no-spin', action='store_true')
     ap.add_argument('--no-arena', action='store_true')
+    ap.add_argument('--verify-attention', action='store_true', help='Repeat each attention call and check its output')
     ap.add_argument('--torch-threads', type=int, default=1)
     ap.add_argument('--group', choices=['auto', 'all', 'g2', 'g3'], default='auto')
     ap.add_argument('--size', type=int, choices=[512, 1024], default=512)
+    ap.add_argument('--width', type=int)
+    ap.add_argument('--height', type=int)
+    ap.add_argument('--strength', type=float)
     ap.add_argument('--run-id', required=True)
     ap.add_argument('--_reexec', action='store_true')
     a = ap.parse_args()
     t_start = time.perf_counter(); c_start = cpu_seconds()
     worker_cpu_total = 0.0
     try:
-        HW = 32 if a.size == 512 else 64
-        IMGTOK = HW * HW
+        height, width = latent_grid(a.size, a.width, a.height)
+        IMGTOK = height * width
         LAYER = lv if a.size == 512 else lh
         RUN_LAYER = lv.run_layer_var if a.size == 512 else lh.run_layer_hd
         if a.torch_threads:
@@ -79,56 +63,54 @@ def main():
             raise SystemExit(f"text_manifest の run_id が違う: {manifest.get('run_id')} != {a.run_id}")
         entries = manifest['items']
         print(f'dit size {a.size} items {len(entries)} failed {len(manifest.get("failed", []))} intra {a.intra} no_spin {a.no_spin} no_arena {a.no_arena} torch_threads {torch.get_num_threads()}', flush=True)
-        print(f'mem before {rn.mem_snapshot()}', flush=True)
-        log = {'run_id': a.run_id, 'size': a.size, 'config': {'intra': a.intra, 'no_spin': a.no_spin, 'no_arena': a.no_arena,
-                          'torch_threads': torch.get_num_threads(), 'group': a.group},
+        print(f'mem before {dd.mem_snapshot()}', flush=True)
+        log = {'run_id': a.run_id, 'size': a.size, 'width': width * 16, 'height': height * 16,
+               'config': {'intra': a.intra, 'no_spin': a.no_spin, 'no_arena': a.no_arena,
+                          'torch_threads': torch.get_num_threads(), 'group': a.group,
+                          'verify_attention': a.verify_attention, 'load_threads': a.load_threads},
                'items': [], 'worker_runs': []}
         if entries:
+            initial = load_initial(out, a.run_id, height, width) if a.strength is not None else None
             gen = rn.load_prepost()
             _rope_cache = {}
             def tables_for(L):
                 if L not in _rope_cache:
-                    _rope_cache[L] = rope_tables(gen, L, a.size)
+                    _rope_cache[L] = rope_tables(gen, L, height, width)
                 return _rope_cache[L]
             def consts_for_key(e):
                 sin, cos = tables_for(int(e['tokens']))
                 return (lv if a.size == 512 else lh).consts_for(sin, cos, int(e['tokens']))
             sch0 = make_scheduler()
-            print(f'scheduler timesteps {sch0.timesteps.tolist()} sigmas {sch0.sigmas.tolist()}', flush=True)
-            timesteps = [float(t) for t in sch0.timesteps.tolist()]
+            start = set_strength(sch0, a.strength)
+            timesteps = sch0.timesteps[start:].tolist()
+            log['strength'] = a.strength
+            log['sigmas'] = sch0.sigmas[start:].tolist()
+            print(f"scheduler timesteps {timesteps} sigmas {log['sigmas']}", flush=True)
             layers = list(range(42))
-            groups, grouped, sessions, sess_s = [layers], False, None, 0.0
-            avail0 = rn.mem_snapshot().get('avail_mb') or 0
-            if a.size == 1024:
-                print(f'1024: avail {avail0:.0f}MB, grouped g3 (14 x 3)', flush=True)
-                groups, grouped = [layers[:14], layers[14:28], layers[28:]], True
-            elif a.group == 'g2':
-                groups, grouped = [layers[:21], layers[21:]], True
-            elif a.group == 'g3':
-                groups, grouped = [layers[:14], layers[14:28], layers[28:]], True
-            elif a.group == 'all':
-                pass
-            elif a.group == 'auto' and avail0 < 15000:
-                print(f'auto: avail {avail0:.0f}MB < 15000MB, grouped g2 from start', flush=True)
-                groups, grouped = [layers[:21], layers[21:]], True
-            # メモリ見込み: 一番大きい組の A+T 組数 x (作成+初回実行) を始める前に確かめる
-            per_pair_mb = 750 if a.size == 1024 else 350
-            largest = max(len(g) for g in groups) if grouped else 42
-            need_mb = largest * per_pair_mb + 1024
-            avail_now = rn.mem_snapshot().get('avail_mb') or 0
+            sessions, sess_s = None, 0.0
+            avail_now = dd.mem_snapshot().get('avail_mb') or 0
+            largest, per_pair_mb, need_mb = dd.group_plan(a.size, a.group, avail_now)
+            groups = [layers[i:i + largest] for i in range(0, len(layers), largest)]
+            grouped = len(groups) > 1
             print(f'memory check: largest_group_pairs {largest} per_pair {per_pair_mb}MB need {need_mb:.0f}MB avail {avail_now:.0f}MB', flush=True)
             if avail_now < need_mb:
                 raise SystemExit(f'メモリ不足: 空き {avail_now:.0f}MB < 見込み {need_mb:.0f}MB (最大組 {largest} 組 x {per_pair_mb}MB + 予備 1024MB)')
-            if not grouped and a.group != 'all':
-                sessions, each, sess_s, fail_at = create_sessions_p5(layers, a)
+            if not grouped:
+                sessions, each, sess_s, fail_at = dd.create_sessions(layers, a, resident=True)
                 if sessions is None:
+                    if a.group == 'all':
+                        raise SystemExit(f'all sessions failed at layer {fail_at}')
                     if a._reexec:
                         raise SystemExit(f'all sessions failed at layer {fail_at} (reexec済み)')
                     import subprocess
                     cmd = [sys.executable, '-u', str(Path(__file__).resolve()), '--items', a.items, '--out', a.out,
-                           '--intra', str(a.intra), '--group', 'g2', '--size', str(a.size), '--run-id', a.run_id, '--_reexec']
+                           '--intra', str(a.intra), '--group', 'g2', '--size', str(a.size), '--run-id', a.run_id,
+                           '--load-threads', str(a.load_threads), '--_reexec',
+                           '--width', str(width * 16), '--height', str(height * 16)]
+                    if a.strength is not None: cmd += ['--strength', str(a.strength)]
                     if a.no_spin: cmd.append('--no-spin')
                     if a.no_arena: cmd.append('--no-arena')
+                    if a.verify_attention: cmd.append('--verify-attention')
                     if a.torch_threads: cmd += ['--torch-threads', str(a.torch_threads)]
                     print(f'all sessions failed at layer {fail_at}, reexec grouped: {cmd}', flush=True)
                     rc = subprocess.run(cmd).returncode
@@ -139,14 +121,10 @@ def main():
                     if sub_cpu.exists():
                         worker_cpu_total = float(json.loads(sub_cpu.read_text(encoding='utf-8')).get('worker_cpu_s', 0.0))
                     return
-            elif not grouped and a.group == 'all':
-                sessions, each, sess_s, fail_at = create_sessions_p5(layers, a)
-                if sessions is None:
-                    raise SystemExit(f'all sessions failed at layer {fail_at}')
             if sessions is not None:
-                print(f'sessions all created {sess_s:.2f}s mem {rn.mem_snapshot()}', flush=True)
+                print(f'sessions all created {sess_s:.2f}s mem {dd.mem_snapshot()}', flush=True)
             log.update({'session_s': sess_s, 'timesteps': timesteps,
-                        'config': {**log['config'], 'grouped': grouped, 'groups': [len(g) for g in groups]}})
+                        'config': {**log['config'], 'load_threads': a.load_threads if grouped else 1, 'grouped': grouped, 'groups': [len(g) for g in groups]}})
             lat_dir = out / 'latents'; lat_dir.mkdir(parents=True, exist_ok=True)
             run_dir = out / '.run' / a.run_id / 'worker'
             run_dir.mkdir(parents=True, exist_ok=True)
@@ -156,24 +134,29 @@ def main():
                 with safe_open(e['cache_file'], framework='pt') as f:
                     embeds = f.get_tensor('last_hidden_state')[None]
                 g = torch.Generator('cpu').manual_seed(int(e['seed']))
-                lat = torch.randn((1, 128, HW, HW), generator=g, dtype=torch.float32)
-                states[f"{e['id']}_s{e['seed']}"] = {'entry': e, 'embeds': embeds, 'lat': lat, 'sch': make_scheduler(), 'wall': 0.0}
+                lat = torch.randn((1, 128, height, width), generator=g, dtype=torch.float32)
+                sch = make_scheduler()
+                if initial is not None:
+                    first = set_strength(sch, a.strength)
+                    lat = sch.scale_noise(initial, sch.timesteps[first:first + 1], lat)
+                states[f"{e['id']}_s{e['seed']}"] = {'entry': e, 'embeds': embeds, 'lat': lat, 'sch': sch, 'wall': 0.0}
             t_dit0 = time.perf_counter()
             for step_idx, ts in enumerate(timesteps):
                 xs, modss, heads = {}, {}, {}
                 for e in entries:
                     st = states[f"{e['id']}_s{e['seed']}"]
-                    x0_t, mod_t, head_t, _rope = rn.preprocess_np(gen, st['lat'], ts, st['embeds'], height=HW, width=HW)
-                    xs[f"{e['id']}_s{e['seed']}"] = x0_t.numpy().astype(np.float32)
+                    x0_t, mod_t, head_t, _rope = rn.preprocess_np(gen, st['lat'], ts, st['embeds'], height=height, width=width)
+                    xs[f"{e['id']}_s{e['seed']}"] = x0_t.numpy().astype(np.float32, copy=False)
                     modss[f"{e['id']}_s{e['seed']}"] = rn.mods_of(mod_t.numpy().astype(np.float32))
                     heads[f"{e['id']}_s{e['seed']}"] = head_t
                 if not grouped:
                     for e in entries:
                         t0 = time.perf_counter()
                         cur = xs[f"{e['id']}_s{e['seed']}"]
+                        constants = consts_for_key(e)
                         for l in layers:
-                            cur, _, _ = RUN_LAYER(sessions, l, cur, modss[f"{e['id']}_s{e['seed']}"], consts_for_key(e))
-                        vel_t = rn.postprocess_np(gen, torch.from_numpy(cur), heads[f"{e['id']}_s{e['seed']}"], height=HW, width=HW)
+                            cur, _, _ = RUN_LAYER(sessions, l, cur, modss[f"{e['id']}_s{e['seed']}"], constants)
+                        vel_t = rn.postprocess_np(gen, torch.from_numpy(cur), heads[f"{e['id']}_s{e['seed']}"], height=height, width=width)
                         st = states[f"{e['id']}_s{e['seed']}"]
                         st['lat'] = st['sch'].step(vel_t, torch.tensor(ts), st['lat'], return_dict=False)[0].float()
                         st['wall'] += time.perf_counter() - t0
@@ -202,23 +185,27 @@ def main():
                         os.replace(tmp_in, win)
                         cmd = [sys.executable, '-u', str(Path(__file__).resolve().parent / 'stage_dit_worker.py'),
                                '--in', str(win), '--out', str(wout), '--layers', f'{grp[0]}-{grp[-1]}',
-                               '--intra', str(a.intra), '--size', str(a.size), '--run-id', a.run_id]
+                               '--intra', str(a.intra), '--size', str(a.size), '--run-id', a.run_id,
+                               '--load-threads', str(a.load_threads)]
                         if a.no_spin: cmd.append('--no-spin')
                         if a.no_arena: cmd.append('--no-arena')
+                        if a.verify_attention: cmd.append('--verify-attention')
                         t_w = time.perf_counter()
                         rc = subprocess.run(cmd).returncode
                         w_wall = time.perf_counter() - t_w
                         w_cpu = 0.0; w_create = None; w_items = []
-                        if done.exists():
+                        if rc == 0:
                             try:
                                 dj = json.loads(done.read_text(encoding='utf-8'))
-                                if dj.get('run_id') == a.run_id:
-                                    w_cpu = float(dj.get('cpu_s', 0.0))
-                                    w_create = dj.get('create_s')
-                                    w_items = [float(t) for t in dj.get('items_s', [])]
-                                    if hashlib.sha256(wout.read_bytes()).hexdigest() != dj.get('sha256'):
-                                        rc = -1
-                                        print('worker output hash mismatch', flush=True)
+                                if (dj.get('run_id') != a.run_id or dj.get('layers') != f'{grp[0]}-{grp[-1]}'
+                                        or dj.get('size') != a.size):
+                                    raise ValueError('Wrong run, layer group or frame in completion marker')
+                                w_cpu = float(dj.get('cpu_s', 0.0))
+                                w_create = dj.get('create_s')
+                                w_items = [float(t) for t in dj.get('items_s', [])]
+                                if hashlib.sha256(wout.read_bytes()).hexdigest() != dj.get('sha256'):
+                                    rc = -1
+                                    print('worker output hash mismatch', flush=True)
                             except Exception as ex:
                                 print(f'worker done marker unreadable: {ex}', flush=True)
                                 rc = -1
@@ -234,13 +221,13 @@ def main():
                             raise RuntimeError(f'worker failed step {step_idx} layers {grp[0]}-{grp[-1]} exit {rc}')
                         z = np.load(wout)
                         for i, e in enumerate(entries):
-                            curs[f"{e['id']}_s{e['seed']}"] = z[f'cur{i}'].astype(np.float32)
+                            curs[f"{e['id']}_s{e['seed']}"] = z[f'cur{i}'].astype(np.float32, copy=False)
                         z.close()
                         if a.size == 1024:
                             win.unlink(missing_ok=True); wout.unlink(missing_ok=True)
                     for e in entries:
                         t0 = time.perf_counter()
-                        vel_t = rn.postprocess_np(gen, torch.from_numpy(curs[f"{e['id']}_s{e['seed']}"]), heads[f"{e['id']}_s{e['seed']}"], height=HW, width=HW)
+                        vel_t = rn.postprocess_np(gen, torch.from_numpy(curs[f"{e['id']}_s{e['seed']}"]), heads[f"{e['id']}_s{e['seed']}"], height=height, width=width)
                         st = states[f"{e['id']}_s{e['seed']}"]
                         st['lat'] = st['sch'].step(vel_t, torch.tensor(ts), st['lat'], return_dict=False)[0].float()
                         st['wall'] += time.perf_counter() - t0
@@ -249,7 +236,7 @@ def main():
                 st = states[f"{e['id']}_s{e['seed']}"]
                 final = st['lat'].numpy().astype(np.float32)
                 name = f"{e['id']}_s{e['seed']}"
-                expected = (1, 128, HW, HW)
+                expected = (1, 128, height, width)
                 if final.shape != expected or final.dtype != np.float32 or not bool(np.isfinite(final).all()):
                     raise SystemExit(f'潜在の検査に失敗: {name} shape={final.shape} dtype={final.dtype} finite={bool(np.isfinite(final).all()) if final.size else False}')
                 tmp_lat = lat_dir / f'{name}.tmp.npz'
@@ -257,11 +244,14 @@ def main():
                 os.replace(tmp_lat, lat_dir / f'{name}.npz')
                 L_i = int(e['tokens']); nchunk_i = LAYER.plan(IMGTOK + L_i)[0]
                 log['items'].append({'id': e['id'], 'seed': e['seed'], 'tokens': L_i, 't_chunks': int(nchunk_i),
-                                     'finite': True, 'wall_4steps_s': round(st['wall'], 2), 'latents': str(lat_dir / f'{name}.npz')})
+                                     'finite': True, 'steps': len(timesteps), 'wall_steps_s': round(st['wall'], 2),
+                                     'latents': str(lat_dir / f'{name}.npz')})
+                if len(timesteps) == 4:
+                    log['items'][-1]['wall_4steps_s'] = round(st['wall'], 2)
                 print(f'dit saved {name} finite True', flush=True)
             if sessions is not None:
                 rn.release_sessions(sessions)
-            log['mem_final'] = rn.mem_snapshot()
+            log['mem_final'] = dd.mem_snapshot()
         wall = time.perf_counter() - t_start; cpu = (cpu_seconds() - c_start) + worker_cpu_total
         # cpu は自プロセス (user+system) と worker が書いた CPU 時間の合計。worker_cpu_s は内訳。
         log['wall_s'] = round(wall, 2); log['cpu_s'] = round(cpu, 2); log['worker_cpu_s'] = round(worker_cpu_total, 2)
